@@ -671,7 +671,17 @@ function parseModelResponse(response: string): {
     // Try to find JSON in the response
     const jsonMatch = response.match(/\{[\s\S]*?\}/);
     if (jsonMatch) {
-      const parsed = JSON.parse(jsonMatch[0]) as {
+      let jsonStr = jsonMatch[0];
+
+      // Normalize common JSON-like output from local models.
+      jsonStr = jsonStr
+        .replace(/(?<=[\[,{]\s*)'([^']+?)'(?=\s*:)/g, '"$1"')
+        .replace(/(?<=:\s*)'([^']*?)'(?=\s*[,}\]])/g, '"$1"')
+        .replace(/\bTrue\b/g, "true")
+        .replace(/\bFalse\b/g, "false")
+        .replace(/\bNone\b/g, "null");
+
+      const parsed = JSON.parse(jsonStr) as {
         level?: string;
         reason?: string;
         confidence?: number;

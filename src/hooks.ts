@@ -1,6 +1,21 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import * as fs from "node:fs";
 import * as path from "node:path";
+
+type LiveSessionStoreEntry = {
+  sessionId: string;
+  updatedAt: number;
+  providerOverride?: string;
+  modelOverride?: string;
+  [key: string]: unknown;
+};
+
+type LiveSessionStore = Record<string, LiveSessionStoreEntry>;
+
+type RoutedModelSelection = {
+  provider: string;
+  model: string;
+};
 import type { PrivacyConfig } from "./types.js";
 import {
   buildMainSessionPlaceholder,
@@ -113,6 +128,136 @@ function resolveHookSessionKey(ctx: { sessionKey?: string; sessionId?: string })
   return ctx.sessionKey || ctx.sessionId || "";
 }
 
+function parseModelRef(ref: string | undefined): RoutedModelSelection | null {
+  const trimmed = ref?.trim();
+  if (!trimmed) return null;
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex <= 0 || slashIndex === trimmed.length - 1) return null;
+  return {
+    provider: trimmed.slice(0, slashIndex),
+    model: trimmed.slice(slashIndex + 1),
+  };
+}
+
+function resolveConfiguredAgentModel(
+  config: Record<string, unknown>,
+  agentId: string,
+): RoutedModelSelection | null {
+  const agents = config.agents as {
+    defaults?: { provider?: string; model?: { primary?: string } };
+    list?: Array<{ id?: string; model?: string }>;
+  } | undefined;
+  const agentModel = agents?.list?.find((entry) => entry.id === agentId)?.model;
+  const resolvedAgentModel = parseModelRef(agentModel);
+  if (resolvedAgentModel) return resolvedAgentModel;
+
+  const primaryRef = agents?.defaults?.model?.primary;
+  const resolvedPrimary = parseModelRef(primaryRef);
+  if (resolvedPrimary) return resolvedPrimary;
+
+  const defaultProvider = agents?.defaults?.provider?.trim();
+  if (!defaultProvider) return null;
+  return { provider: defaultProvider, model: "" };
+}
+
+function resolveLiveSessionStorePath(storeTemplate: string | undefined, agentId: string): string {
+  const homeDir = process.env.HOME || process.env.USERPROFILE || "/root";
+  if (!storeTemplate) {
+    return path.resolve(homeDir, ".openclaw", "agents", agentId, "sessions", "sessions.json");
+  }
+
+  const withAgent = storeTemplate.includes("{agentId}")
+    ? storeTemplate.replaceAll("{agentId}", agentId)
+    : storeTemplate;
+  const expanded = withAgent.startsWith("~")
+    ? path.join(homeDir, withAgent.slice(1))
+    : withAgent;
+  return path.resolve(expanded);
+}
+
+function loadLiveSessionStore(storePath: string): LiveSessionStore {
+  try {
+    const raw = fs.readFileSync(storePath, "utf-8");
+    const parsed = JSON.parse(raw) as LiveSessionStore;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistLiveSessionSelection(params: {
+  storePath: string;
+  sessionKey: string;
+  sessionId?: string;
+  selection: RoutedModelSelection;
+}): boolean {
+  const { storePath, sessionKey, selection } = params;
+  const sessionId = params.sessionId?.trim() || sessionKey;
+  if (!sessionKey || !selection.provider || !selection.model) return false;
+
+  const store = loadLiveSessionStore(storePath);
+  const existing = store[sessionKey];
+  const nextEntry: LiveSessionStoreEntry = existing
+    ? { ...existing }
+    : { sessionId, updatedAt: Date.now() };
+
+  const changed =
+    nextEntry.sessionId !== sessionId ||
+    nextEntry.providerOverride !== selection.provider ||
+    nextEntry.modelOverride !== selection.model;
+  if (!changed) return false;
+
+  nextEntry.sessionId = sessionId;
+  nextEntry.providerOverride = selection.provider;
+  nextEntry.modelOverride = selection.model;
+  nextEntry.updatedAt = Date.now();
+  store[sessionKey] = nextEntry;
+
+  fs.mkdirSync(path.dirname(storePath), { recursive: true });
+  fs.writeFileSync(storePath, JSON.stringify(store, null, 2) + "\n", { encoding: "utf-8", mode: 0o600 });
+  return true;
+}
+
+function routeWithLiveSessionSync(params: {
+  api: OpenClawPluginApi;
+  config: Record<string, unknown>;
+  sessionKey: string;
+  sessionId?: string;
+  agentId?: string;
+  provider: string;
+  model?: string;
+  fallbackSelection?: RoutedModelSelection | null;
+}): { providerOverride: string; modelOverride?: string } {
+  const provider = params.provider.trim();
+  const resolvedModel = params.model?.trim() || params.fallbackSelection?.model?.trim() || "";
+  if (!provider) return { providerOverride: params.provider };
+
+  if (!resolvedModel) {
+    return { providerOverride: provider };
+  }
+
+  const selection: RoutedModelSelection = { provider, model: resolvedModel };
+  const agentId = params.agentId?.trim() || "main";
+  const sessionCfg = params.config.session as { store?: string } | undefined;
+  const storePath = resolveLiveSessionStorePath(sessionCfg?.store, agentId);
+
+  try {
+    persistLiveSessionSelection({
+      storePath,
+      sessionKey: params.sessionKey,
+      sessionId: params.sessionId,
+      selection,
+    });
+  } catch (err) {
+    params.api.logger.warn("[ClawXrouter] Failed to sync live session model for " + params.sessionKey + ": " + String(err));
+  }
+
+  return {
+    providerOverride: selection.provider,
+    modelOverride: selection.model,
+  };
+}
+
 // Workspace dir cache — set from first hook that has PluginHookAgentContext
 let _cachedWorkspaceDir: string | undefined;
 
@@ -133,6 +278,19 @@ export function registerHooks(api: OpenClawPluginApi): void {
       const sessionKey = resolveHookSessionKey(ctx);
       if (!sessionKey || !prompt) return;
 
+      const agentId = ctx.agentId?.trim() || "main";
+      const configuredSelection = resolveConfiguredAgentModel(api.config as Record<string, unknown>, agentId);
+      const route = (provider: string, model?: string) => routeWithLiveSessionSync({
+        api,
+        config: api.config as Record<string, unknown>,
+        sessionKey,
+        sessionId: ctx.sessionId,
+        agentId,
+        provider,
+        model,
+        fallbackSelection: configuredSelection,
+      });
+
       clearActiveLocalRouting(sessionKey);
       resetTurnLevel(sessionKey);
       consumeDetection(sessionKey);
@@ -145,7 +303,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
       if (isGuardSessionKey(sessionKey)) {
         const guardCfg = getGuardAgentConfig(privacyConfig);
         if (guardCfg) {
-          return { providerOverride: guardCfg.provider, modelOverride: guardCfg.modelName };
+          return route(guardCfg.provider, guardCfg.modelName);
         }
         return;
       }
@@ -182,7 +340,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
         const provider = guardCfg?.provider ?? defaultProvider;
         const model = guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1";
         api.logger.info(`[ClawXrouter] S3 (rule fast-path) — routing to ${provider}/${model}`);
-        return { providerOverride: provider, modelOverride: model };
+        return route(provider, model);
       }
 
       // ── Normal path: run the full router pipeline ──────────────────
@@ -241,10 +399,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
             () => { try { return api.runtime.config.loadConfig(); } catch { return undefined; } },
           );
         }
-        return {
-          providerOverride: "clawxrouter-privacy",
-          ...(targetModel ? { modelOverride: targetModel } : {}),
-        };
+        return route("clawxrouter-privacy", targetModel);
       }
 
       // S3 from LLM detector (rules didn't catch it above): route to local
@@ -259,18 +414,12 @@ export function registerHooks(api: OpenClawPluginApi): void {
         });
         if (decision.target) {
           api.logger.info(`[ClawXrouter] S3 — routing to ${decision.target.provider}/${decision.target.model} [${decision.routerId}]`);
-          return {
-            providerOverride: decision.target.provider,
-            ...(decision.target.model ? { modelOverride: decision.target.model } : {}),
-          };
+          return route(decision.target.provider, decision.target.model);
         }
         const guardCfg = getGuardAgentConfig(privacyConfig);
         const defaultProvider = privacyConfig.localModel?.provider ?? "ollama";
         api.logger.info(`[ClawXrouter] S3 — routing to ${guardCfg?.provider ?? defaultProvider}/${guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1"} [${decision.routerId}]`);
-        return {
-          providerOverride: guardCfg?.provider ?? defaultProvider,
-          modelOverride: guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1",
-        };
+        return route(guardCfg?.provider ?? defaultProvider, guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1");
       }
 
       // Desensitize for S2 (needed for both proxy markers and local prompt).
@@ -291,10 +440,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
           });
           const guardCfg = getGuardAgentConfig(privacyConfig);
           const fallbackProvider = privacyConfig.localModel?.provider ?? "ollama";
-          return {
-            providerOverride: guardCfg?.provider ?? fallbackProvider,
-            modelOverride: guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1",
-          };
+          return route(guardCfg?.provider ?? fallbackProvider, guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1");
         }
         desensitized = result.desensitized;
       }
@@ -313,10 +459,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
         markSessionAsPrivate(sessionKey, decision.level);
         if (decision.target) {
           api.logger.info(`[ClawXrouter] S2 — routing to ${decision.target.provider}/${decision.target.model} [${decision.routerId}]`);
-          return {
-            providerOverride: decision.target.provider,
-            ...(decision.target.model ? { modelOverride: decision.target.model } : {}),
-          };
+          return route(decision.target.provider, decision.target.model);
         }
       }
 
@@ -335,19 +478,13 @@ export function registerHooks(api: OpenClawPluginApi): void {
           );
         }
         api.logger.info(`[ClawXrouter] S2 — routing through privacy proxy${targetModel ? ` (model=${targetModel})` : ""} [${decision.routerId}]`);
-        return {
-          providerOverride: "clawxrouter-privacy",
-          ...(targetModel ? { modelOverride: targetModel } : {}),
-        };
+        return route("clawxrouter-privacy", targetModel);
       }
 
       // Non-privacy routers may return redirect with a custom target
       if (decision.action === "redirect" && decision.target) {
         api.logger.info(`[ClawXrouter] ${decision.level} — custom route to ${decision.target.provider}/${decision.target.model} [${decision.routerId}]`);
-        return {
-          providerOverride: decision.target.provider,
-          ...(decision.target.model ? { modelOverride: decision.target.model } : {}),
-        };
+        return route(decision.target.provider, decision.target.model);
       }
 
       // Block action at model resolve level → route to edge model as safeguard
@@ -361,10 +498,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
         const guardCfg = getGuardAgentConfig(privacyConfig);
         const defaultProvider = privacyConfig.localModel?.provider ?? "ollama";
         api.logger.warn(`[ClawXrouter] ${decision.level} BLOCK — redirecting to edge model [${decision.routerId}]`);
-        return {
-          providerOverride: guardCfg?.provider ?? defaultProvider,
-          modelOverride: guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1",
-        };
+        return route(guardCfg?.provider ?? defaultProvider, guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1");
       }
 
       // Transform action: the router rewrote the prompt content.
@@ -383,10 +517,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
           const guardCfg = getGuardAgentConfig(privacyConfig);
           const defaultProvider = privacyConfig.localModel?.provider ?? "ollama";
           api.logger.info(`[ClawXrouter] S3 TRANSFORM — routing to edge model [${decision.routerId}]`);
-          return {
-            providerOverride: guardCfg?.provider ?? defaultProvider,
-            modelOverride: guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1",
-          };
+          return route(guardCfg?.provider ?? defaultProvider, guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1");
         }
 
         if (decision.level === "S2") {
@@ -405,10 +536,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
             const guardCfg = getGuardAgentConfig(privacyConfig);
             const defaultProvider = privacyConfig.localModel?.provider ?? "ollama";
             api.logger.info(`[ClawXrouter] S2 TRANSFORM — routing to local ${guardCfg?.provider ?? defaultProvider} [${decision.routerId}]`);
-            return {
-              providerOverride: guardCfg?.provider ?? defaultProvider,
-              modelOverride: guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1",
-            };
+            return route(guardCfg?.provider ?? defaultProvider, guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1");
           }
 
           const transformModel = decision.target?.model;
@@ -424,18 +552,15 @@ export function registerHooks(api: OpenClawPluginApi): void {
           }
           const transformModelInfo = transformModel ? ` (model=${transformModel})` : "";
           api.logger.info(`[ClawXrouter] S2 TRANSFORM — routing through privacy proxy${transformModelInfo} [${decision.routerId}]`);
-          return {
-            providerOverride: "clawxrouter-privacy",
-            ...(transformModel ? { modelOverride: transformModel } : {}),
-          };
+          return route("clawxrouter-privacy", transformModel);
         }
 
         // S1 + transform: route through proxy for defense-in-depth
-        return { providerOverride: "clawxrouter-privacy" };
+        return route("clawxrouter-privacy");
       }
 
       // Default: route through proxy for defense-in-depth
-      return { providerOverride: "clawxrouter-privacy" };
+      return route("clawxrouter-privacy");
     } catch (err) {
       api.logger.error(`[ClawXrouter] Error in before_model_resolve hook: ${String(err)}`);
     }
@@ -1117,6 +1242,19 @@ export function registerHooks(api: OpenClawPluginApi): void {
       const sessionKey = resolveHookSessionKey(ctx);
       if (!sessionKey.includes(":subagent:") || !prompt?.trim()) return;
 
+      const agentId = ctx.agentId?.trim() || "main";
+      const configuredSelection = resolveConfiguredAgentModel(api.config as Record<string, unknown>, agentId);
+      const subagentRoute = (provider: string, model?: string) => routeWithLiveSessionSync({
+        api,
+        config: api.config as Record<string, unknown>,
+        sessionKey,
+        sessionId: ctx.sessionId,
+        agentId,
+        provider,
+        model,
+        fallbackSelection: configuredSelection,
+      });
+
       const privacyConfig = getLiveConfig();
       if (!privacyConfig.enabled) return;
 
@@ -1139,10 +1277,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
         const provider = guardCfg?.provider ?? defaultProvider;
         const model = guardCfg?.modelName ?? privacyConfig.localModel?.model ?? "openbmb/minicpm4.1";
         api.logger.info(`[ClawXrouter] Subagent ${decision.level} — routing to ${provider}/${model}`);
-        return {
-          providerOverride: provider,
-          modelOverride: model,
-        };
+        return subagentRoute(provider, model);
       }
       if (decision.level === "S2") {
         const privacyCfg = getLiveConfig();
@@ -1153,7 +1288,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
           const provider = guardCfg?.provider ?? fallbackProvider;
           const model = guardCfg?.modelName ?? privacyCfg.localModel?.model ?? "openbmb/minicpm4.1";
           api.logger.warn(`[ClawXrouter] Subagent S2 desensitization failed — routing to local ${provider}/${model}`);
-          return { providerOverride: provider, modelOverride: model };
+          return subagentRoute(provider, model);
         }
 
         markSessionAsPrivate(sessionKey, "S2");
@@ -1163,10 +1298,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
           const guardCfg = getGuardAgentConfig(privacyCfg);
           const defaultProvider = privacyCfg.localModel?.provider ?? "ollama";
           api.logger.info(`[ClawXrouter] Subagent S2 — routing to local ${guardCfg?.provider ?? defaultProvider}`);
-          return {
-            providerOverride: guardCfg?.provider ?? defaultProvider,
-            modelOverride: guardCfg?.modelName ?? privacyCfg.localModel?.model ?? "openbmb/minicpm4.1",
-          };
+          return subagentRoute(guardCfg?.provider ?? defaultProvider, guardCfg?.modelName ?? privacyCfg.localModel?.model ?? "openbmb/minicpm4.1");
         }
 
         const subTargetModel = decision.target?.model;
@@ -1187,7 +1319,7 @@ export function registerHooks(api: OpenClawPluginApi): void {
         api.logger.info("[ClawXrouter] Subagent S2 — routing through privacy proxy");
         return {
           prependContext: `${CLAWXROUTER_S2_OPEN}\n${desenResult.desensitized}\n${CLAWXROUTER_S2_CLOSE}`,
-          providerOverride: "clawxrouter-privacy",
+          ...subagentRoute("clawxrouter-privacy"),
         };
       }
     } catch (err) {
